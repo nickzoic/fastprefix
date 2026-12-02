@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "Cython>=3.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fastprefix"
+version = "0.1.0"
+description = "Fast shared prefix/suffix for str, plus a drop-in os.path.commonprefix replacement"
+readme = "README.md"
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Cython",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/nickzoic/fastprefix"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["fastprefix"]
+
+[tool.setuptools.package-data]
+fastprefix = ["*.pyi", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.cibuildwheel]
+test-requires = "pytest"
+test-command = "pytest {project}/tests -q"
+skip = "*-musllinux_i686 pp*"

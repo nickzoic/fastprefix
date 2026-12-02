@@ -1,0 +1,65 @@
+# fastprefix
+
+Fast shared prefix / suffix for `str`, written in Cython, plus a drop-in
+replacement for `os.path.commonprefix` for code that uses it on plain strings
+rather than paths.
+
+`os.path.commonprefix` is deprecated as of Python 3.15 (it's character-wise, so
+`commonprefix(['/usr/lib', '/usr/local/lib'])` is `'/usr/l'`, which is rarely
+what you want for paths — use `os.path.commonpath` for that).  There's no
+stdlib successor for the genuine *string* use case, which is what this fills.
+
+```python
+from fastprefix import find_shared_prefix, find_shared_suffix, commonprefix
+
+find_shared_prefix("interstellar", "internet")   # 5
+find_shared_suffix("walking", "talking")         # 6
+commonprefix(["Python is great!", "Python is not bad", "Python helps"])  # 'Python '
+```
+
+| function | description |
+|---|---|
+| `find_shared_prefix(s1: str, s2: str) -> int` | number of leading characters in common |
+| `find_shared_suffix(s1: str, s2: str) -> int` | number of trailing characters in common |
+| `commonprefix(m)` | same results as `os.path.commonprefix(m)`, without the `DeprecationWarning`; accepts `str`, `bytes`, `os.PathLike`, `str` subclasses, and sequences of lists/tuples |
+
+## How it works
+
+When both strings use the same PEP 393 storage width (the common case) the
+comparison runs on the raw buffers: a short word-at-a-time probe for early
+mismatches, then `memcmp` over 256-byte blocks (libc's `memcmp` is SIMD
+optimised), then a word-at-a-time scan to find the exact mismatching byte.
+Strings of different storage widths (e.g. Latin-1 vs UCS-2) use a plain C
+character loop, which is slower but still much faster than Python.
+
+The word/`memcmp` fast path is compiled for GCC and Clang; other compilers
+fall back to a byte loop.
+
+## Performance
+
+Python 3.14.6, x86-64 Linux (3.14 so that `os.path.commonprefix` isn't paying
+for the `warnings.warn` call it gained in 3.15).  Two ASCII strings sharing a
+prefix of N characters; best of 5:
+
+| N | `find_shared_prefix` | `commonprefix` | simple Python helper | `os.path.commonprefix` | speed-up vs `os.path.commonprefix` |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 38 ns | 56 ns | 195 ns | 393 ns | 7× |
+| 64 | 41 ns | 75 ns | 1.2 µs | 1.4 µs | 19× |
+| 512 | 56 ns | 103 ns | 9.1 µs | 9.4 µs | 92× |
+| 4,096 | 116 ns | 204 ns | 76.7 µs | 77.8 µs | 381× |
+| 50,000 | 1.1 µs | 2.0 µs | 943.9 µs | 949.3 µs | 471× |
+
+UCS-2 / UCS-4 strings, `find_shared_suffix`, many-string lists and the
+mixed-width slow path are in [`benchmarks/results-py3.14.md`](benchmarks/results-py3.14.md).
+Reproduce with `python benchmarks/bench.py` (use Python ≤ 3.14).
+
+## Development
+
+```sh
+pip install -e . pytest      # builds the extension (needs Cython and a C compiler)
+pytest
+```
+
+CI builds and tests on Linux, macOS and Windows for Python 3.9–3.14 (plus
+3.15-dev, allowed to fail); tagged releases build an sdist and wheels with
+cibuildwheel and upload them as workflow artifacts.
