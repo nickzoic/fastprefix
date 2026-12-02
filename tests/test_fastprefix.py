@@ -137,6 +137,63 @@ def test_type_errors():
             fp.find_shared_suffix("a", bad)
 
 
+# ---------------------------------------------------------------------- bytes
+
+@pytest.mark.parametrize("length", EDGE_LENGTHS)
+def test_bytes_at_boundaries(length):
+    base = b"\xe9" * length  # high-bit bytes, to catch any signedness slip
+    for tail_a, tail_b in [(b"x", b"y"), (b"x", b""), (b"", b"y"), (b"", b"")]:
+        a, b = base + tail_a, base + tail_b
+        assert fp.find_shared_prefix_bytes(a, b) == ref_prefix(a, b)
+        a, b = tail_a + base, tail_b + base
+        assert fp.find_shared_suffix_bytes(a, b) == ref_suffix(a, b)
+
+
+def test_bytes_every_mismatch_position():
+    n = 700
+    base = b"a" * n
+    for pos in range(n):
+        b = base[:pos] + b"\xff" + base[pos + 1:]
+        assert fp.find_shared_prefix_bytes(base, b) == pos
+        assert fp.find_shared_suffix_bytes(base, b) == n - pos - 1
+
+
+def test_bytes_randomised():
+    rng = random.Random(99)
+    for _ in range(5000):
+        shared = bytes(rng.choice(b"ab\x00\xff") for _ in range(rng.choice([0, 1, 5, 40, 300, 700])))
+        a = shared + bytes(rng.choice(b"ab\x00\xff") for _ in range(rng.randint(0, 20)))
+        b = shared + bytes(rng.choice(b"ab\x00\xff") for _ in range(rng.randint(0, 20)))
+        assert fp.find_shared_prefix_bytes(a, b) == ref_prefix(a, b)
+        a = bytes(rng.choice(b"ab\x00\xff") for _ in range(rng.randint(0, 20))) + shared
+        b = bytes(rng.choice(b"ab\x00\xff") for _ in range(rng.randint(0, 20))) + shared
+        assert fp.find_shared_suffix_bytes(a, b) == ref_suffix(a, b)
+
+
+def test_bytes_basic_and_errors():
+    assert fp.find_shared_prefix_bytes(b"", b"") == 0
+    assert fp.find_shared_prefix_bytes(b"abc", b"abd") == 2
+    assert fp.find_shared_prefix_bytes(b"abc", b"abcd") == 3
+    assert fp.find_shared_suffix_bytes(b"xabc", b"yabc") == 3
+    assert fp.find_shared_suffix_bytes(b"abc", b"xabc") == 3
+    assert fp.find_shared_suffix_bytes(b"", b"abc") == 0
+
+    class B(bytes):
+        pass
+
+    assert fp.find_shared_prefix_bytes(B(b"hello"), b"help") == 3
+    for bad in (None, "abc", 1, bytearray(b"a"), memoryview(b"a")):
+        with pytest.raises(TypeError):
+            fp.find_shared_prefix_bytes(bad, b"a")
+        with pytest.raises(TypeError):
+            fp.find_shared_suffix_bytes(b"a", bad)
+    # the str functions still reject bytes, and vice versa
+    with pytest.raises(TypeError):
+        fp.find_shared_prefix(b"a", b"a")
+    with pytest.raises(TypeError):
+        fp.find_shared_prefix_bytes("a", "a")
+
+
 # ---------------------------------------------------------------- commonprefix
 
 def test_commonprefix_basic():

@@ -4,6 +4,8 @@
 
 * ``find_shared_prefix(s1, s2)``  -> number of leading characters in common
 * ``find_shared_suffix(s1, s2)``  -> number of trailing characters in common
+* ``find_shared_prefix_bytes(b1, b2)`` / ``find_shared_suffix_bytes(b1, b2)``
+                                  -> the same for ``bytes``
 * ``commonprefix(m)``             -> drop-in for ``os.path.commonprefix``
                                      (no DeprecationWarning)
 
@@ -172,6 +174,16 @@ cdef inline Py_ssize_t _prefix_bytes(bytes a, bytes b, Py_ssize_t limit) noexcep
                            <const unsigned char*>PyBytes_AS_STRING(b), n)
 
 
+cdef inline Py_ssize_t _suffix_bytes(bytes a, bytes b) noexcept:
+    cdef Py_ssize_t la = PyBytes_GET_SIZE(a)
+    cdef Py_ssize_t lb = PyBytes_GET_SIZE(b)
+    cdef Py_ssize_t n = la if la < lb else lb
+    if n == 0:
+        return 0
+    return fp_suffix_bytes(<const unsigned char*>PyBytes_AS_STRING(a) + la,
+                           <const unsigned char*>PyBytes_AS_STRING(b) + lb, n)
+
+
 # --------------------------------------------------------------------------
 # public API
 # --------------------------------------------------------------------------
@@ -203,6 +215,34 @@ def find_shared_suffix(s1, s2):
     _check_str(s1, "s1")
     _check_str(s2, "s2")
     return _suffix_str(<str>s1, <str>s2)
+
+
+cdef inline int _check_bytes(object b, str name) except -1:
+    if not PyBytes_Check(b):
+        raise TypeError(f"{name} must be bytes, not {type(b).__name__}")
+    return 0
+
+
+@cython.embedsignature(False)
+def find_shared_prefix_bytes(b1, b2):
+    """find_shared_prefix_bytes(b1: bytes, b2: bytes) -> int
+
+    Return the number of leading bytes shared by *b1* and *b2*.
+    """
+    _check_bytes(b1, "b1")
+    _check_bytes(b2, "b2")
+    return _prefix_bytes(<bytes>b1, <bytes>b2, -1)
+
+
+@cython.embedsignature(False)
+def find_shared_suffix_bytes(b1, b2):
+    """find_shared_suffix_bytes(b1: bytes, b2: bytes) -> int
+
+    Return the number of trailing bytes shared by *b1* and *b2*.
+    """
+    _check_bytes(b1, "b1")
+    _check_bytes(b2, "b2")
+    return _suffix_bytes(<bytes>b1, <bytes>b2)
 
 
 def commonprefix(m, /):
@@ -257,4 +297,10 @@ def _commonprefix_sequences(m):
     return s1
 
 
-__all__ = ["find_shared_prefix", "find_shared_suffix", "commonprefix"]
+__all__ = [
+    "find_shared_prefix",
+    "find_shared_suffix",
+    "find_shared_prefix_bytes",
+    "find_shared_suffix_bytes",
+    "commonprefix",
+]

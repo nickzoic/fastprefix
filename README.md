@@ -1,6 +1,6 @@
 # fastprefix
 
-Fast shared prefix / suffix for `str`, written in Cython, plus a drop-in
+Fast shared prefix / suffix for `str` and `bytes`, written in Cython, plus a drop-in
 replacement for `os.path.commonprefix` for code that uses it on plain strings
 rather than paths.
 
@@ -10,10 +10,15 @@ what you want for paths — use `os.path.commonpath` for that).  There's no
 stdlib successor for the genuine *string* use case, which is what this fills.
 
 ```python
-from fastprefix import find_shared_prefix, find_shared_suffix, commonprefix
+from fastprefix import (
+    find_shared_prefix, find_shared_suffix,
+    find_shared_prefix_bytes, find_shared_suffix_bytes,
+    commonprefix,
+)
 
 find_shared_prefix("interstellar", "internet")   # 5
 find_shared_suffix("walking", "talking")         # 6
+find_shared_prefix_bytes(b"interstellar", b"internet")  # 5
 commonprefix(["Python is great!", "Python is not bad", "Python helps"])  # 'Python '
 ```
 
@@ -21,6 +26,8 @@ commonprefix(["Python is great!", "Python is not bad", "Python helps"])  # 'Pyth
 |---|---|
 | `find_shared_prefix(s1: str, s2: str) -> int` | number of leading characters in common |
 | `find_shared_suffix(s1: str, s2: str) -> int` | number of trailing characters in common |
+| `find_shared_prefix_bytes(b1: bytes, b2: bytes) -> int` | same, for `bytes` (and subclasses; not `bytearray`/`memoryview`) |
+| `find_shared_suffix_bytes(b1: bytes, b2: bytes) -> int` | same, for `bytes` |
 | `commonprefix(m)` | same results as `os.path.commonprefix(m)`, without the `DeprecationWarning`; accepts `str`, `bytes`, `os.PathLike`, `str` subclasses, and sequences of lists/tuples |
 
 ## How it works
@@ -49,7 +56,10 @@ prefix of N characters; best of 5:
 | 4,096 | 116 ns | 204 ns | 76.7 µs | 77.8 µs | 381× |
 | 50,000 | 1.1 µs | 2.0 µs | 943.9 µs | 949.3 µs | 471× |
 
-UCS-2 / UCS-4 strings, `find_shared_suffix`, many-string lists and the
+`bytes` behave the same way (50,000 shared bytes: `find_shared_prefix_bytes`
+785 ns, `commonprefix` 1.8 µs, `os.path.commonprefix` 1.14 ms, about 635×).
+
+UCS-2 / UCS-4 strings, the suffix functions, many-string lists and the
 mixed-width slow path are in [`benchmarks/results-py3.14.md`](benchmarks/results-py3.14.md).
 Reproduce with `python benchmarks/bench.py` (use Python ≤ 3.14).
 
@@ -60,6 +70,6 @@ pip install -e . pytest      # builds the extension (needs Cython and a C compil
 pytest
 ```
 
-CI builds and tests on Linux, macOS and Windows for Python 3.9–3.14 (plus
+CI builds and tests on Linux, macOS and Windows for Python 3.10–3.14 (plus
 3.15-dev, allowed to fail); tagged releases build an sdist and wheels with
 cibuildwheel and upload them as workflow artifacts.

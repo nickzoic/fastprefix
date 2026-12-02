@@ -32,6 +32,15 @@ def py_helper(strs):
     return lo
 
 
+def py_suffix(a, b):
+    i = 0
+    la, lb = len(a), len(b)
+    n = min(la, lb)
+    while i < n and a[la - 1 - i] == b[lb - 1 - i]:
+        i += 1
+    return i
+
+
 def py_find_shared_prefix(a, b):
     lo, hi = (a, b) if a < b else (b, a)
     for i, c in enumerate(lo):
@@ -120,17 +129,39 @@ def main():
                 f"{t_py / t_fcp:,.0f}× | {t_os / t_fcp:,.0f}× |")
         out()
 
+    out("### Two *bytes* objects sharing a prefix of N bytes\n")
+    out("| N | fast.find_shared_prefix_bytes | fast.commonprefix | py helper | "
+        "os.path.commonprefix | speed-up vs py helper | vs os.path.commonprefix |")
+    out("|---:|---:|---:|---:|---:|---:|---:|")
+    for n in lengths:
+        base = b"a" * n
+        a, b = base + b"x", base + b"y"
+        lst = [a, b]
+        assert fp.find_shared_prefix_bytes(a, b) == n
+        assert fp.commonprefix(lst) == py_helper(lst) == os.path.commonprefix(lst)
+        t_fsp = timeit(lambda: fp.find_shared_prefix_bytes(a, b))
+        t_fcp = timeit(lambda: fp.commonprefix(lst))
+        t_py = timeit(lambda: py_helper(lst))
+        t_os = timeit(lambda: os.path.commonprefix(lst))
+        out(f"| {n:,} | {fmt(t_fsp)} | {fmt(t_fcp)} | {fmt(t_py)} | {fmt(t_os)} | "
+            f"{t_py / t_fcp:,.0f}\u00d7 | {t_os / t_fcp:,.0f}\u00d7 |")
+    out()
+
+    out("### find_shared_suffix_bytes vs Python\n")
+    out("| N | fast.find_shared_suffix_bytes | py (reversed-loop) | speed-up |")
+    out("|---:|---:|---:|---:|")
+    for n in lengths:
+        a = b"x" + b"a" * n
+        b = b"y" + b"a" * n
+        assert fp.find_shared_suffix_bytes(a, b) == n
+        t_f = timeit(lambda: fp.find_shared_suffix_bytes(a, b))
+        t_p = timeit(lambda: py_suffix(a, b), budget=0.15)
+        out(f"| {n:,} | {fmt(t_f)} | {fmt(t_p)} | {t_p / t_f:,.0f}\u00d7 |")
+    out()
+
     out("### find_shared_suffix vs Python (ASCII)\n")
     out("| N | fast.find_shared_suffix | py (reversed-loop) | speed-up |")
     out("|---:|---:|---:|---:|")
-
-    def py_suffix(a, b):
-        i = 0
-        la, lb = len(a), len(b)
-        n = min(la, lb)
-        while i < n and a[la - 1 - i] == b[lb - 1 - i]:
-            i += 1
-        return i
 
     for n in lengths:
         a = "x" + "a" * n
