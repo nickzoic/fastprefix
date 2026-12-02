@@ -7,7 +7,7 @@ name = "fastprefix"
 version = "0.1.0"
 description = "Fast shared prefix/suffix for str, plus a drop-in os.path.commonprefix replacement"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Cython",
     "Programming Language :: Python :: 3",
