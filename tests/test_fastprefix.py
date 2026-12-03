@@ -5,6 +5,8 @@ import random
 import threading
 import warnings
 
+import sys
+
 import pytest
 
 import fastprefix as fp
@@ -441,3 +443,164 @@ def test_lcs_type_errors():
         fp.longest_common_substring("a", b"a")
     with pytest.raises(TypeError):
         fp.longest_common_substring(1, 2)
+
+
+# ------------------------------------------------------------ one against many
+
+def _rand_str(rng, alpha, n):
+    return "".join(rng.choice(alpha) for _ in range(n))
+
+
+@pytest.mark.parametrize("kind", ALPHABETS)
+def test_prefix_suffix_many_match_single_calls(kind):
+    rng = random.Random(21)
+    alpha = ALPHABETS[kind]
+    for _ in range(200):
+        shared = _rand_str(rng, alpha, rng.choice([0, 3, 40, 300, 700]))
+        s = shared + _rand_str(rng, alpha, rng.randint(0, 5))
+        others = [shared + _rand_str(rng, alpha, rng.randint(0, 5))
+                  for _ in range(rng.randint(0, 6))]
+        assert fp.find_shared_prefix_many(s, others) == [
+            fp.find_shared_prefix(s, t) for t in others]
+        s = _rand_str(rng, alpha, rng.randint(0, 5)) + shared
+        others = [_rand_str(rng, alpha, rng.randint(0, 5)) + shared
+                  for _ in range(rng.randint(0, 6))]
+        assert fp.find_shared_suffix_many(s, others) == [
+            fp.find_shared_suffix(s, t) for t in others]
+
+
+def test_prefix_suffix_many_mixed_widths_bytes_and_iterables():
+    others = ["abc", "ab€", "ab😀", "", "xyz"]
+    assert fp.find_shared_prefix_many("abé", others) == [2, 2, 2, 0, 0]
+    assert fp.find_shared_suffix_many("é", ["é", "€é", "😀", ""]) == [1, 1, 0, 0]
+    assert fp.find_shared_prefix_many(b"hello", [b"help", b"he", b"", b"hello!"]) == [3, 2, 0, 5]
+    assert fp.find_shared_suffix_many(b"walking", [b"talking", b"ing", b"x"]) == [6, 3, 0]
+    assert fp.find_shared_prefix_many("abc", iter(["abd", "abc"])) == [2, 3]
+    assert fp.find_shared_prefix_many("abc", []) == []
+    assert fp.find_shared_prefix_many("abc", ("abx",)) == [2]
+
+
+def test_prefix_suffix_many_type_errors():
+    for fn in (fp.find_shared_prefix_many, fp.find_shared_suffix_many):
+        with pytest.raises(TypeError):
+            fn(1, ["a"])
+        with pytest.raises(TypeError):
+            fn("a", [b"a"])
+        with pytest.raises(TypeError):
+            fn(b"a", ["a"])
+        with pytest.raises(TypeError):
+            fn("a", ["a", None])
+
+
+@pytest.mark.parametrize("alpha", ["ab", "abc", "abcdefghijklmnopqrstuvwxyz"])
+def test_index_matches_one_shot_and_difflib(alpha):
+    rng = random.Random(len(alpha) * 31)
+    for _ in range(300):
+        ref = _rand_str(rng, alpha, rng.randint(0, 80))
+        ix = fp.CommonSubstringIndex(ref)
+        for _ in range(8):
+            other = _rand_str(rng, alpha, rng.randint(0, 80))
+            got = ix.find(other)
+            assert got == fp.find_longest_common_substring(ref, other)
+            assert got == ref_lcs(ref, other)
+
+
+def test_index_mixed_widths_and_bytes():
+    rng = random.Random(404)
+    alphabets = list(ALPHABETS.values())
+    for _ in range(600):
+        ka, kb = rng.choice(alphabets), rng.choice(alphabets)
+        shared = _rand_str(rng, "ab", rng.randint(0, 6))
+        ref = _rand_str(rng, ka, rng.randint(0, 25)) + shared + _rand_str(rng, ka, rng.randint(0, 25))
+        other = _rand_str(rng, kb, rng.randint(0, 25)) + shared + _rand_str(rng, kb, rng.randint(0, 25))
+        assert fp.CommonSubstringIndex(ref).find(other) == ref_lcs(ref, other)
+    for _ in range(600):
+        al = rng.choice([b"ab", b"abc\x00\xff", bytes(range(256))])
+        ref = bytes(rng.choice(al) for _ in range(rng.randint(0, 50)))
+        other = bytes(rng.choice(al) for _ in range(rng.randint(0, 50)))
+        assert fp.CommonSubstringIndex(ref).find(other) == ref_lcs(ref, other)
+
+
+def test_index_basics():
+    ix = fp.CommonSubstringIndex("the quick brown fox")
+    assert ix.reference == "the quick brown fox"
+    assert ix.find("a quick brown dog") == (3, 1, 13)
+    assert ix.find("") == (0, 0, 0)
+    assert ix.find("zzz") == (0, 0, 0)
+    assert ix.find("the quick brown fox") == (0, 0, 19)
+    assert ix.find("xx the quick brown fox xx") == (0, 3, 19)
+    assert ix.find_many(["fox", "the", "quick brown", "nope", "ZZZ"]) == [
+        (16, 0, 3), (0, 0, 3), (4, 0, 11), (2, 3, 1), (0, 0, 0)]
+    assert ix.find_many(iter(["fox"])) == [(16, 0, 3)]
+    assert ix.find_many([]) == []
+    assert "str" in repr(ix) and "19" in repr(ix)
+    empty = fp.CommonSubstringIndex("")
+    assert empty.find("abc") == (0, 0, 0) and empty.find("") == (0, 0, 0)
+    bx = fp.CommonSubstringIndex(b"xxabcdyy")
+    assert bx.find(b"zabcdw") == (2, 1, 4)
+    # the index keeps working after many uses
+    for _ in range(1000):
+        assert ix.find("brown") == (10, 0, 5)
+
+
+def test_index_type_errors():
+    for bad in (None, 1, ["a"], bytearray(b"a")):
+        with pytest.raises(TypeError):
+            fp.CommonSubstringIndex(bad)
+    with pytest.raises(TypeError):
+        fp.CommonSubstringIndex("abc").find(b"abc")
+    with pytest.raises(TypeError):
+        fp.CommonSubstringIndex(b"abc").find("abc")
+    with pytest.raises(TypeError):
+        fp.CommonSubstringIndex("abc").find(None)
+    with pytest.raises(TypeError):
+        fp.CommonSubstringIndex("abc").find_many(["ok", 3])
+
+
+def test_index_large_planted_and_whole_reference_match():
+    rng = random.Random(9)
+    doc = _rand_str(rng, "abcdefghijklmnopqrstuvwxyz", 50_000)
+    ix = fp.CommonSubstringIndex(doc)
+    for _ in range(50):
+        i = rng.randrange(len(doc) - 100)
+        q = "#" * rng.randint(0, 5) + doc[i:i + 60] + "#" * rng.randint(0, 5)
+        start_ref, start_q, n = ix.find(q)
+        assert n >= 60
+        assert doc[start_ref:start_ref + n] == q[start_q:start_q + n]
+        assert (start_ref, start_q, n) == fp.find_longest_common_substring(doc, q)
+    assert ix.find(doc) == (0, 0, 50_000)
+    assert ix.find("zz" + doc + "zz") == (0, 2, 50_000)
+
+
+def test_index_shared_between_threads():
+    rng = random.Random(12)
+    ref = _rand_str(rng, "abcd", 20_000)
+    ix = fp.CommonSubstringIndex(ref)
+    queries = [_rand_str(rng, "abcd", 6000) for _ in range(8)]
+    expected = [ix.find(q) for q in queries]
+    results = [None] * len(queries)
+
+    def work(k):
+        results[k] = [ix.find(queries[k]) for _ in range(5)]
+
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(len(queries))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [[e] * 5 for e in expected]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux ru_maxrss units")
+def test_index_does_not_leak():
+    resource = pytest.importorskip("resource")
+    ref = "".join(random.Random(1).choice("abcdefgh") for _ in range(20_000))
+    fp.CommonSubstringIndex(ref).find("abc")  # warm up allocator
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KiB
+    for _ in range(300):
+        ix = fp.CommonSubstringIndex(ref)
+        ix.find("abcabc")
+        del ix
+    grown_mib = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024
+    # one index is ~3-4 MiB; leaking all 300 would be ~1 GiB
+    assert grown_mib < 100, grown_mib

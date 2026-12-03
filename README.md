@@ -16,6 +16,8 @@ from fastprefix import (
     find_shared_prefix_bytes, find_shared_suffix_bytes,
     find_longest_common_substring, find_longest_common_substring_bytes,
     longest_common_substring,
+    find_shared_prefix_many, find_shared_suffix_many,
+    CommonSubstringIndex,
     commonprefix,
 )
 
@@ -24,6 +26,12 @@ find_shared_suffix("walking", "talking")         # 6
 find_shared_prefix_bytes(b"interstellar", b"internet")  # 5
 find_longest_common_substring("the quick brown fox", "a quick brown dog")  # (3, 1, 13)
 longest_common_substring("the quick brown fox", "a quick brown dog")       # ' quick brown '
+
+# one string against many
+find_shared_prefix_many("hello", ["help", "he", "world"])   # [3, 2, 0]
+index = CommonSubstringIndex(open("big_document.txt").read())   # build once...
+index.find("a quick brown dog")        # ...then each lookup only scans the query
+index.find_many(queries)               # list of (start_in_document, start_in_query, length)
 commonprefix(["Python is great!", "Python is not bad", "Python helps"])  # 'Python '
 ```
 
@@ -36,6 +44,8 @@ commonprefix(["Python is great!", "Python is not bad", "Python helps"])  # 'Pyth
 | `find_longest_common_substring(s1: str, s2: str) -> (start1, start2, length)` | longest substring occurring in both strings; `(0, 0, 0)` if there is none |
 | `find_longest_common_substring_bytes(b1: bytes, b2: bytes) -> (start1, start2, length)` | same, for `bytes` |
 | `longest_common_substring(a, b)` | the substring itself, for two `str` or two `bytes` |
+| `find_shared_prefix_many(s, others)` / `find_shared_suffix_many(s, others)` | `[find_shared_prefix(s, t) for t in others]` (or suffix) without the per-call overhead; `str` or `bytes` |
+| `CommonSubstringIndex(reference)` | index a `str`/`bytes` once; `.find(other)` and `.find_many(others)` return what `find_longest_common_substring(reference, other)` would, scanning only `other`; thread-safe |
 | `commonprefix(m)` | same results as `os.path.commonprefix(m)`, without the `DeprecationWarning`; accepts `str`, `bytes`, `os.PathLike`, `str` subclasses, and sequences of lists/tuples |
 
 ## How it works
@@ -65,6 +75,20 @@ The result matches
 exactly, ties included: the longest match wins, then the one starting earliest
 in `s1`, then earliest in `s2`.
 
+### One string against many
+
+Prefix and suffix have nothing to precompute, so the `_many` functions only
+remove the per-call Python overhead: about 3× faster for short strings, 2× at
+a couple of hundred characters, and no gain once the strings are long enough
+that the comparison itself dominates.
+
+The longest common substring *can* reuse work: `CommonSubstringIndex` builds
+the suffix automaton of the reference once, and every `find` then costs
+O(len(other)) however long the reference is.  That is a large win when the
+reference is much longer than the strings tested against it, and about 2× when
+they are similar in size.  It makes no difference when the reference is tiny
+and the other strings are long.  See the table below.
+
 ## Performance
 
 Python 3.14.6, x86-64 Linux (3.14 so that `os.path.commonprefix` isn't paying
@@ -88,10 +112,25 @@ Python):
 
 | N | `find_longest_common_substring` | `difflib` | speed-up |
 |---:|---:|---:|---:|
-| 100 | 1.6 µs | 41.3 µs | 26× |
-| 1,000 | 19.9 µs | 4.43 ms | 223× |
-| 10,000 | 536 µs | 438 ms | 817× |
-| 50,000 | 4.60 ms | 10.98 s | 2,388× |
+| 100 | 1.6 µs | 41.9 µs | 26× |
+| 1,000 | 20.7 µs | 4.50 ms | 217× |
+| 10,000 | 542 µs | 437 ms | 808× |
+| 50,000 | 4.58 ms | 10.94 s | 2,389× |
+
+One string against many (per string tested; "loop" is a Python loop over the
+single-pair function):
+
+| scenario | loop | one-vs-many | speed-up |
+|---|---:|---:|---:|
+| prefix, 100,000 strings of 20 chars | 25 ns | 9 ns | 2.9× |
+| prefix, 20,000 strings of 200 chars | 31 ns | 17 ns | 1.8× |
+| LCS: 50,000-char document vs 1,000 queries of 20–50 chars | 420 µs | 0.84 µs | 501× |
+| LCS: 1,000-char reference vs 20,000 strings of 30 chars | 12.1 µs | 0.55 µs | 22× |
+| LCS: 1,000-char reference vs 1,000 strings of 1,000 chars | 28.1 µs | 15.4 µs | 1.8× |
+| LCS: 20-char reference vs 1,000 strings of 10,000 chars | 123 µs | 122 µs | 1.0× |
+
+The index takes about 2.8 ms to build for the 50,000-character document, and
+pays for itself after ~7 queries.
 
 UCS-2 / UCS-4 strings, the suffix functions, other text types, many-string lists and the
 mixed-width slow path are in [`benchmarks/results-py3.14.md`](benchmarks/results-py3.14.md).

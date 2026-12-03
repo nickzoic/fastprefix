@@ -10,6 +10,10 @@
                                   -> ``(start1, start2, length)`` of the longest
                                      common contiguous substring, in O(n + m)
 * ``longest_common_substring(s1, s2)`` -> that substring itself (str or bytes)
+* ``find_shared_prefix_many`` / ``find_shared_suffix_many``
+                                  -> one string against many, no per-call overhead
+* ``CommonSubstringIndex(reference)`` -> index one string, then find its longest
+                                     common substring with many others cheaply
 * ``commonprefix(m)``             -> drop-in for ``os.path.commonprefix``
                                      (no DeprecationWarning)
 
@@ -24,7 +28,7 @@ string against a UCS-2 string) fall back to a plain C character loop.
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_GET_SIZE
 from libc.stdint cimport int32_t, uint32_t, uint64_t
-from libc.stdlib cimport calloc, free, malloc
+from libc.stdlib cimport calloc, free, malloc, realloc
 
 cdef extern from "Python.h":
     int PyUnicode_Check(object o)
@@ -412,19 +416,46 @@ cdef int _dp_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
     return 0
 
 
-# Suffix automaton of `a`, scanned with `b`.
-# res = (start in a, start in b, length).  0 ok, -1 out of memory, -2 too long.
-# build_is_first: `a` plays the role of difflib's first sequence, so ties are
-# broken by the smallest start in `a`; otherwise `b` is the first sequence and
-# the earliest end in `b` already is the right tie-break.
+# A built suffix automaton.  Immutable once built, so it can be scanned from
+# any number of threads at once.
 #
 # Transitions live in one hash table keyed by (state, char), so a lookup costs
-# O(1) however large the alphabet is.  Each state also keeps a short list of
-# its outgoing characters, used only to copy a state's edges when cloning it.
-cdef int _sam_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
-                   bint build_is_first, Py_ssize_t* res) noexcept nogil:
-    cdef Py_ssize_t cap_states, cap_edges, i, j, best = 0, best_a = 0, best_b = 0
-    cdef Py_ssize_t l = 0, st, idx, idx2
+# O(1) however large the alphabet is.  While building, each state also keeps a
+# short list of its outgoing characters, used only to copy a state's edges when
+# cloning it; those lists sit at the end of `mem` and can be trimmed off.
+cdef struct Sam:
+    Py_ssize_t na          # length of the string it was built from
+    Py_ssize_t cap_states
+    size_t mask
+    int shift
+    int32_t* mem           # slen | link | first | (build-only: lhead | lch | lnx)
+    int32_t* slen
+    int32_t* link
+    int32_t* first         # end index of the first occurrence of each state
+    fp_slot_t* table
+
+
+cdef void _sam_free(Sam* sam) noexcept nogil:
+    free(<void*>sam.table)
+    free(<void*>sam.mem)
+    sam.table = NULL
+    sam.mem = NULL
+
+
+# Drop the clone-time edge lists once the automaton is complete.
+cdef void _sam_trim(Sam* sam) noexcept nogil:
+    cdef int32_t* small = <int32_t*>realloc(
+        <void*>sam.mem, 3 * sam.cap_states * sizeof(int32_t))
+    if small != NULL:
+        sam.mem = small
+        sam.slen = small
+        sam.link = small + sam.cap_states
+        sam.first = small + 2 * sam.cap_states
+
+
+# 0 ok, -1 out of memory, -2 too long.
+cdef int _sam_build(const symA* a, Py_ssize_t na, Sam* sam) noexcept nogil:
+    cdef Py_ssize_t cap_states, cap_edges, i, idx, idx2
     cdef size_t cap, mask
     cdef int bits, shift
     cdef int32_t* mem
@@ -435,7 +466,7 @@ cdef int _sam_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
     cdef uint32_t* lch
     cdef int32_t* lnx
     cdef fp_slot_t* table
-    cdef int32_t sz, ne, cur, last, p, q, clone, it, s, v
+    cdef int32_t sz, ne, cur, last, p, q, clone, it, v
     cdef uint32_t c, ch
     cdef uint64_t key
 
@@ -526,8 +557,36 @@ cdef int _sam_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
                 link[cur] = clone
         last = cur
 
-    s = 0
-    l = 0
+    sam.na = na
+    sam.cap_states = cap_states
+    sam.mask = mask
+    sam.shift = shift
+    sam.mem = mem
+    sam.slen = slen
+    sam.link = link
+    sam.first = first
+    sam.table = table
+    return 0
+
+
+# Scan `b` through the automaton (built from some string `a`).
+# res = (start in a, start in b, length).
+# build_is_first: `a` plays the role of difflib's first sequence, so ties are
+# broken by the smallest start in `a`; otherwise `b` is the first sequence and
+# the earliest end in `b` already is the right tie-break.
+cdef void _sam_scan(const Sam* sam, const symB* b, Py_ssize_t nb,
+                    bint build_is_first, Py_ssize_t* res) noexcept nogil:
+    cdef const fp_slot_t* table = sam.table
+    cdef const int32_t* slen = sam.slen
+    cdef const int32_t* link = sam.link
+    cdef const int32_t* first = sam.first
+    cdef size_t mask = sam.mask
+    cdef int shift = sam.shift
+    cdef Py_ssize_t na = sam.na
+    cdef Py_ssize_t j, idx, l = 0, st, best = 0, best_a = 0, best_b = 0
+    cdef int32_t s = 0
+    cdef uint32_t c
+
     for j in range(nb):
         c = <uint32_t>b[j]
         while True:
@@ -552,11 +611,20 @@ cdef int _sam_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
             if st < best_a:
                 best_a = st
                 best_b = j - l + 1
-    free(<void*>table)
-    free(<void*>mem)
     res[0] = best_a
     res[1] = best_b
     res[2] = best
+
+
+# One-shot: build the automaton of `a`, scan `b`, free it.
+cdef int _sam_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
+                   bint build_is_first, Py_ssize_t* res) noexcept nogil:
+    cdef Sam sam
+    cdef int rc = _sam_build(a, na, &sam)
+    if rc != 0:
+        return rc
+    _sam_scan(&sam, b, nb, build_is_first, res)
+    _sam_free(&sam)
     return 0
 
 
@@ -697,6 +765,181 @@ def longest_common_substring(a, b):
     return a[r[0]:r[0] + r[2]]
 
 
+# --------------------------------------------------------------------------
+# one string against many
+# --------------------------------------------------------------------------
+
+def find_shared_prefix_many(s, others):
+    """find_shared_prefix_many(s, others) -> list[int]
+
+    ``[find_shared_prefix(s, t) for t in others]`` without the per-call
+    overhead.  *s* and every item of *others* must be ``str``, or all
+    ``bytes``.
+    """
+    cdef list out = []
+    cdef object t
+    if PyUnicode_Check(s):
+        for t in others:
+            _check_str(t, "item of others")
+            out.append(_prefix_str(<str>s, <str>t, -1))
+    elif PyBytes_Check(s):
+        for t in others:
+            _check_bytes(t, "item of others")
+            out.append(_prefix_bytes(<bytes>s, <bytes>t, -1))
+    else:
+        raise TypeError(f"s must be str or bytes, not {type(s).__name__}")
+    return out
+
+
+def find_shared_suffix_many(s, others):
+    """find_shared_suffix_many(s, others) -> list[int]
+
+    ``[find_shared_suffix(s, t) for t in others]`` without the per-call
+    overhead.  *s* and every item of *others* must be ``str``, or all
+    ``bytes``.
+    """
+    cdef list out = []
+    cdef object t
+    if PyUnicode_Check(s):
+        for t in others:
+            _check_str(t, "item of others")
+            out.append(_suffix_str(<str>s, <str>t))
+    elif PyBytes_Check(s):
+        for t in others:
+            _check_bytes(t, "item of others")
+            out.append(_suffix_bytes(<bytes>s, <bytes>t))
+    else:
+        raise TypeError(f"s must be str or bytes, not {type(s).__name__}")
+    return out
+
+
+cdef void _scan_kind(const Sam* sam, int kind, const void* data, Py_ssize_t n,
+                     Py_ssize_t* res) noexcept nogil:
+    # The automaton doesn't care how wide the scanned string's characters are.
+    if kind == 1:
+        _sam_scan[u8](sam, <const u8*>data, n, True, res)
+    elif kind == 2:
+        _sam_scan[u16](sam, <const u16*>data, n, True, res)
+    else:
+        _sam_scan[u32](sam, <const u32*>data, n, True, res)
+
+
+cdef class CommonSubstringIndex:
+    """CommonSubstringIndex(reference)
+
+    Index *reference* (a ``str`` or ``bytes``) once, then find its longest
+    common substring with any number of other strings.
+
+    ``index.find(other)`` returns exactly what
+    ``find_longest_common_substring(reference, other)`` would (or the
+    ``_bytes`` version), but the work of preparing *reference* is done once, in
+    the constructor, and each call only scans *other*.  That makes a call cost
+    O(len(other)) however long *reference* is.  An index is immutable, so it
+    may be shared between threads.
+
+    Costs roughly 150-250 bytes per character of *reference*, which must be
+    shorter than 2**30 characters.
+    """
+    cdef Sam _sam
+    cdef bint _built
+    cdef bint _is_bytes
+    cdef object _ref
+
+    def __cinit__(self, reference):
+        cdef Py_ssize_t n
+        cdef int kind, rc = 0
+        cdef const void* data
+        cdef Sam* sam = &self._sam
+        self._built = False
+        if PyUnicode_Check(reference):
+            self._is_bytes = False
+            n = PyUnicode_GET_LENGTH(reference)
+            kind = PyUnicode_KIND(reference)
+            data = PyUnicode_DATA(reference)
+        elif PyBytes_Check(reference):
+            self._is_bytes = True
+            n = PyBytes_GET_SIZE(reference)
+            kind = 1
+            data = PyBytes_AS_STRING(reference)
+        else:
+            raise TypeError(
+                f"reference must be str or bytes, not {type(reference).__name__}")
+        with nogil:
+            if kind == 1:
+                rc = _sam_build[u8](<const u8*>data, n, sam)
+            elif kind == 2:
+                rc = _sam_build[u16](<const u16*>data, n, sam)
+            else:
+                rc = _sam_build[u32](<const u32*>data, n, sam)
+            if rc == 0:
+                _sam_trim(sam)
+        if rc == -1:
+            raise MemoryError()
+        if rc == -2:
+            raise OverflowError("reference is too long to index")
+        self._built = True
+        self._ref = reference
+
+    def __dealloc__(self):
+        if self._built:
+            _sam_free(&self._sam)
+
+    @property
+    def reference(self):
+        """The string this index was built from."""
+        return self._ref
+
+    cdef tuple _find(self, object other):
+        cdef Py_ssize_t res[3]
+        cdef Py_ssize_t nb
+        cdef const void* data
+        cdef int kind
+        cdef const Sam* sam = &self._sam
+        if self._is_bytes:
+            if not PyBytes_Check(other):
+                raise TypeError(f"other must be bytes, not {type(other).__name__}")
+            nb = PyBytes_GET_SIZE(other)
+            kind = 1
+            data = PyBytes_AS_STRING(other)
+        else:
+            if not PyUnicode_Check(other):
+                raise TypeError(f"other must be str, not {type(other).__name__}")
+            nb = PyUnicode_GET_LENGTH(other)
+            kind = PyUnicode_KIND(other)
+            data = PyUnicode_DATA(other)
+        if nb == 0 or sam.na == 0:
+            return (0, 0, 0)
+        if nb >= GIL_RELEASE_TOTAL:
+            with nogil:
+                _scan_kind(sam, kind, data, nb, res)
+        else:
+            _scan_kind(sam, kind, data, nb, res)
+        return (res[0], res[1], res[2])
+
+    def find(self, other):
+        """find(other) -> (start_in_reference, start_in_other, length)
+
+        Longest common substring of the reference and *other*; ties go to the
+        earliest start in the reference, then the earliest in *other*.
+        """
+        return self._find(other)
+
+    def find_many(self, others):
+        """find_many(others) -> list of (start_in_reference, start_in_other, length)
+
+        ``[index.find(t) for t in others]`` without the per-call overhead.
+        """
+        cdef list out = []
+        cdef object t
+        for t in others:
+            out.append(self._find(t))
+        return out
+
+    def __repr__(self):
+        return f"<CommonSubstringIndex of {type(self._ref).__name__} length {len(self._ref)}>"
+
+
+
 # Test/benchmark hooks: force one algorithm.  method: "auto", "dp" or "sam".
 def _find_lcs(a, b, str method="auto"):
     cdef int m = {"auto": 0, "dp": 1, "sam": 2}[method]
@@ -716,5 +959,8 @@ __all__ = [
     "find_longest_common_substring",
     "find_longest_common_substring_bytes",
     "longest_common_substring",
+    "find_shared_prefix_many",
+    "find_shared_suffix_many",
+    "CommonSubstringIndex",
     "commonprefix",
 ]
