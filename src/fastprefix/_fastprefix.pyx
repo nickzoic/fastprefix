@@ -6,6 +6,10 @@
 * ``find_shared_suffix(s1, s2)``  -> number of trailing characters in common
 * ``find_shared_prefix_bytes(b1, b2)`` / ``find_shared_suffix_bytes(b1, b2)``
                                   -> the same for ``bytes``
+* ``find_longest_common_substring(s1, s2)`` (+ ``_bytes``)
+                                  -> ``(start1, start2, length)`` of the longest
+                                     common contiguous substring, in O(n + m)
+* ``longest_common_substring(s1, s2)`` -> that substring itself (str or bytes)
 * ``commonprefix(m)``             -> drop-in for ``os.path.commonprefix``
                                      (no DeprecationWarning)
 
@@ -19,6 +23,8 @@ string against a UCS-2 string) fall back to a plain C character loop.
 
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_GET_SIZE
+from libc.stdint cimport int32_t, uint32_t, uint64_t
+from libc.stdlib cimport calloc, free, malloc
 
 cdef extern from "Python.h":
     int PyUnicode_Check(object o)
@@ -297,10 +303,418 @@ def _commonprefix_sequences(m):
     return s1
 
 
+# --------------------------------------------------------------------------
+# longest common substring
+#
+# Two algorithms, both returning the same answer as
+# difflib.SequenceMatcher(None, s1, s2, autojunk=False).find_longest_match()
+# (longest match; ties broken by earliest start in s1, then earliest in s2):
+#
+#   * a rolling-row O(n*m) DP, used when n*m is small (no allocation worth
+#     speaking of, tiny constant);
+#   * a suffix automaton of the shorter string, scanned with the longer one:
+#     O(n + m) time, a few dozen bytes per character of the shorter string.
+#
+# They are specialised for every combination of PEP 393 storage widths
+# (1, 2 or 4 bytes per character) via fused types, and run without the GIL
+# on large inputs.
+# --------------------------------------------------------------------------
+
+ctypedef unsigned char u8
+ctypedef unsigned short u16
+ctypedef unsigned int u32
+
+ctypedef fused symA:
+    u8
+    u16
+    u32
+
+ctypedef fused symB:
+    u8
+    u16
+    u32
+
+cdef enum:
+    DP_FACTOR = 16          # use the DP when n*m <= DP_FACTOR * (n + m)
+    GIL_RELEASE_TOTAL = 2048  # release the GIL when n + m is at least this
+    SAM_MAX_LEN = 1 << 30   # int32 state/position indices
+
+cdef extern from *:
+    """
+    #include <stdint.h>
+    #include <stddef.h>
+
+    /* Open-addressed (linear probing) transition table keyed by (state, char).
+       key == 0 marks an empty slot, so states are stored as state + 1. */
+    typedef struct { uint64_t key; int32_t val; int32_t pad; } fp_slot_t;
+
+    static inline uint64_t fp_key(int32_t state, uint32_t ch) {
+        return ((uint64_t)(uint32_t)(state + 1) << 32) | (uint64_t)ch;
+    }
+
+    /* Slot holding `key`, or the empty slot where it would be inserted.
+       The caller keeps the load factor <= 0.5, so this always terminates. */
+    static inline size_t fp_slot(const fp_slot_t *t, size_t mask, int shift,
+                                 uint64_t key) {
+        size_t h = (size_t)((key * 0x9E3779B97F4A7C15ULL) >> shift);
+        while (t[h].key != 0 && t[h].key != key)
+            h = (h + 1) & mask;
+        return h;
+    }
+    """
+    ctypedef struct fp_slot_t:
+        uint64_t key
+        int32_t val
+    uint64_t fp_key(int32_t state, uint32_t ch) noexcept nogil
+    size_t fp_slot(const fp_slot_t* t, size_t mask, int shift, uint64_t key) noexcept nogil
+
+
+# res = (start in a, start in b, length).  0 ok, -1 out of memory.
+cdef int _dp_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
+                  Py_ssize_t* res) noexcept nogil:
+    cdef Py_ssize_t* base = <Py_ssize_t*>calloc(2 * (nb + 1), sizeof(Py_ssize_t))
+    cdef Py_ssize_t* prev = base
+    cdef Py_ssize_t* cur
+    cdef Py_ssize_t* tmp
+    cdef Py_ssize_t i, j, v, best = 0, ei = -1, ej = -1
+    cdef Py_ssize_t limit = na if na < nb else nb  # can't do better than this
+    cdef u32 ai
+    if base == NULL:
+        return -1
+    cur = base + (nb + 1)
+    for i in range(na):
+        ai = <u32>a[i]
+        for j in range(nb):
+            if ai == <u32>b[j]:
+                v = prev[j] + 1
+                cur[j + 1] = v
+                if v > best:
+                    best = v
+                    ei = i
+                    ej = j
+            else:
+                cur[j + 1] = 0
+        if best == limit:
+            # Whole shorter string matched.  Any later match of this length
+            # would end (and so start) later, so this one wins the tie-break.
+            break
+        tmp = prev
+        prev = cur
+        cur = tmp
+    free(<void*>base)
+    if best:
+        res[0] = ei - best + 1
+        res[1] = ej - best + 1
+    else:
+        res[0] = 0
+        res[1] = 0
+    res[2] = best
+    return 0
+
+
+# Suffix automaton of `a`, scanned with `b`.
+# res = (start in a, start in b, length).  0 ok, -1 out of memory, -2 too long.
+# build_is_first: `a` plays the role of difflib's first sequence, so ties are
+# broken by the smallest start in `a`; otherwise `b` is the first sequence and
+# the earliest end in `b` already is the right tie-break.
+#
+# Transitions live in one hash table keyed by (state, char), so a lookup costs
+# O(1) however large the alphabet is.  Each state also keeps a short list of
+# its outgoing characters, used only to copy a state's edges when cloning it.
+cdef int _sam_core(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
+                   bint build_is_first, Py_ssize_t* res) noexcept nogil:
+    cdef Py_ssize_t cap_states, cap_edges, i, j, best = 0, best_a = 0, best_b = 0
+    cdef Py_ssize_t l = 0, st, idx, idx2
+    cdef size_t cap, mask
+    cdef int bits, shift
+    cdef int32_t* mem
+    cdef int32_t* slen
+    cdef int32_t* link
+    cdef int32_t* first
+    cdef int32_t* lhead
+    cdef uint32_t* lch
+    cdef int32_t* lnx
+    cdef fp_slot_t* table
+    cdef int32_t sz, ne, cur, last, p, q, clone, it, s, v
+    cdef uint32_t c, ch
+    cdef uint64_t key
+
+    if na >= SAM_MAX_LEN:
+        return -2
+    cap_states = 2 * na + 2
+    cap_edges = 3 * na + 4
+    bits = 4
+    while (<size_t>1 << bits) < <size_t>(2 * cap_edges):
+        bits += 1
+    cap = <size_t>1 << bits
+    mask = cap - 1
+    shift = 64 - bits
+    table = <fp_slot_t*>calloc(cap, sizeof(fp_slot_t))
+    mem = <int32_t*>malloc((4 * cap_states + 2 * cap_edges) * sizeof(int32_t))
+    if table == NULL or mem == NULL:
+        free(<void*>table)
+        free(<void*>mem)
+        return -1
+    slen = mem
+    link = mem + cap_states
+    first = mem + 2 * cap_states
+    lhead = mem + 3 * cap_states
+    lch = <uint32_t*>(mem + 4 * cap_states)
+    lnx = mem + 4 * cap_states + cap_edges
+    slen[0] = 0
+    link[0] = -1
+    first[0] = -1
+    lhead[0] = -1
+    sz = 1
+    last = 0
+    ne = 0
+    idx = 0
+
+    for i in range(na):
+        c = <uint32_t>a[i]
+        cur = sz
+        sz += 1
+        slen[cur] = slen[last] + 1
+        first[cur] = <int32_t>i
+        lhead[cur] = -1
+        p = last
+        while p != -1:
+            key = fp_key(p, c)
+            idx = fp_slot(table, mask, shift, key)
+            if table[idx].key != 0:
+                break
+            table[idx].key = key
+            table[idx].val = cur
+            lch[ne] = c
+            lnx[ne] = lhead[p]
+            lhead[p] = ne
+            ne += 1
+            p = link[p]
+        if p == -1:
+            link[cur] = 0
+        else:
+            q = table[idx].val
+            if slen[p] + 1 == slen[q]:
+                link[cur] = q
+            else:
+                clone = sz
+                sz += 1
+                slen[clone] = slen[p] + 1
+                first[clone] = first[q]
+                link[clone] = link[q]
+                lhead[clone] = -1
+                it = lhead[q]
+                while it >= 0:
+                    ch = lch[it]
+                    v = table[fp_slot(table, mask, shift, fp_key(q, ch))].val
+                    key = fp_key(clone, ch)
+                    idx2 = fp_slot(table, mask, shift, key)
+                    table[idx2].key = key
+                    table[idx2].val = v
+                    lch[ne] = ch
+                    lnx[ne] = lhead[clone]
+                    lhead[clone] = ne
+                    ne += 1
+                    it = lnx[it]
+                while p != -1:
+                    idx = fp_slot(table, mask, shift, fp_key(p, c))
+                    if table[idx].key == 0 or table[idx].val != q:
+                        break
+                    table[idx].val = clone
+                    p = link[p]
+                link[q] = clone
+                link[cur] = clone
+        last = cur
+
+    s = 0
+    l = 0
+    for j in range(nb):
+        c = <uint32_t>b[j]
+        while True:
+            idx = fp_slot(table, mask, shift, fp_key(s, c))
+            if table[idx].key != 0:
+                s = table[idx].val
+                l += 1
+                break
+            if s == 0:
+                l = 0
+                break
+            s = link[s]
+            l = slen[s]
+        if l > best:
+            best = l
+            best_a = first[s] - l + 1
+            best_b = j - l + 1
+            if best == na:
+                break
+        elif build_is_first and l == best and l > 0:
+            st = first[s] - l + 1
+            if st < best_a:
+                best_a = st
+                best_b = j - l + 1
+    free(<void*>table)
+    free(<void*>mem)
+    res[0] = best_a
+    res[1] = best_b
+    res[2] = best
+    return 0
+
+
+# method: 0 = pick automatically, 1 = DP, 2 = suffix automaton
+cdef int _run(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
+              int method, Py_ssize_t* res) noexcept nogil:
+    cdef Py_ssize_t tmp[3]
+    cdef int rc
+    if method == 1 or (method == 0 and na * nb <= <Py_ssize_t>DP_FACTOR * (na + nb)):
+        return _dp_core(a, na, b, nb, res)
+    if na <= nb:
+        return _sam_core(a, na, b, nb, True, res)
+    rc = _sam_core(b, nb, a, na, False, tmp)
+    if rc != 0:
+        return rc
+    res[0] = tmp[1]
+    res[1] = tmp[0]
+    res[2] = tmp[2]
+    return 0
+
+
+cdef int _dispatch(int ka, const void* pa, Py_ssize_t na,
+                   int kb, const void* pb, Py_ssize_t nb,
+                   int method, Py_ssize_t* res) noexcept nogil:
+    if ka == 1:
+        if kb == 1:
+            return _run[u8, u8](<const u8*>pa, na, <const u8*>pb, nb, method, res)
+        if kb == 2:
+            return _run[u8, u16](<const u8*>pa, na, <const u16*>pb, nb, method, res)
+        return _run[u8, u32](<const u8*>pa, na, <const u32*>pb, nb, method, res)
+    if ka == 2:
+        if kb == 1:
+            return _run[u16, u8](<const u16*>pa, na, <const u8*>pb, nb, method, res)
+        if kb == 2:
+            return _run[u16, u16](<const u16*>pa, na, <const u16*>pb, nb, method, res)
+        return _run[u16, u32](<const u16*>pa, na, <const u32*>pb, nb, method, res)
+    if kb == 1:
+        return _run[u32, u8](<const u32*>pa, na, <const u8*>pb, nb, method, res)
+    if kb == 2:
+        return _run[u32, u16](<const u32*>pa, na, <const u16*>pb, nb, method, res)
+    return _run[u32, u32](<const u32*>pa, na, <const u32*>pb, nb, method, res)
+
+
+cdef tuple _finish(int rc, Py_ssize_t* res):
+    if rc == -1:
+        raise MemoryError()
+    if rc == -2:
+        raise OverflowError("the shorter string is too long for the suffix automaton")
+    return (res[0], res[1], res[2])
+
+
+cdef tuple _lcs_str(str a, str b, int method):
+    cdef Py_ssize_t res[3]
+    cdef Py_ssize_t la = PyUnicode_GET_LENGTH(a)
+    cdef Py_ssize_t lb = PyUnicode_GET_LENGTH(b)
+    cdef int ka, kb, rc
+    cdef const void* da
+    cdef const void* db
+    if la == 0 or lb == 0:
+        return (0, 0, 0)
+    ka = PyUnicode_KIND(a)
+    kb = PyUnicode_KIND(b)
+    da = PyUnicode_DATA(a)
+    db = PyUnicode_DATA(b)
+    if la + lb >= GIL_RELEASE_TOTAL:
+        with nogil:
+            rc = _dispatch(ka, da, la, kb, db, lb, method, res)
+    else:
+        rc = _dispatch(ka, da, la, kb, db, lb, method, res)
+    return _finish(rc, res)
+
+
+cdef tuple _lcs_bytes(bytes a, bytes b, int method):
+    cdef Py_ssize_t res[3]
+    cdef Py_ssize_t la = PyBytes_GET_SIZE(a)
+    cdef Py_ssize_t lb = PyBytes_GET_SIZE(b)
+    cdef const u8* da
+    cdef const u8* db
+    cdef int rc
+    if la == 0 or lb == 0:
+        return (0, 0, 0)
+    da = <const u8*>PyBytes_AS_STRING(a)
+    db = <const u8*>PyBytes_AS_STRING(b)
+    if la + lb >= GIL_RELEASE_TOTAL:
+        with nogil:
+            rc = _run[u8, u8](da, la, db, lb, method, res)
+    else:
+        rc = _run[u8, u8](da, la, db, lb, method, res)
+    return _finish(rc, res)
+
+
+@cython.embedsignature(False)
+def find_longest_common_substring(s1, s2):
+    """find_longest_common_substring(s1: str, s2: str) -> tuple[int, int, int]
+
+    Return ``(start1, start2, length)`` of the longest substring that occurs
+    in both *s1* and *s2*.  If several substrings tie for longest, the one
+    starting earliest in *s1* wins, then the one starting earliest in *s2*
+    (the same choice as ``difflib.SequenceMatcher(None, s1, s2,
+    autojunk=False).find_longest_match()``).  With nothing in common the
+    result is ``(0, 0, 0)``.
+
+    Runs in O(len(s1) + len(s2)) time using a suffix automaton of the
+    shorter string (a tiny DP is used for very small inputs), and releases
+    the GIL on large inputs.
+    """
+    _check_str(s1, "s1")
+    _check_str(s2, "s2")
+    return _lcs_str(<str>s1, <str>s2, 0)
+
+
+@cython.embedsignature(False)
+def find_longest_common_substring_bytes(b1, b2):
+    """find_longest_common_substring_bytes(b1: bytes, b2: bytes) -> tuple[int, int, int]
+
+    Like :func:`find_longest_common_substring`, for ``bytes``.
+    """
+    _check_bytes(b1, "b1")
+    _check_bytes(b2, "b2")
+    return _lcs_bytes(<bytes>b1, <bytes>b2, 0)
+
+
+@cython.embedsignature(False)
+def longest_common_substring(a, b):
+    """longest_common_substring(a, b)
+
+    Return the longest substring common to *a* and *b*, which must both be
+    ``str`` or both be ``bytes``.  Ties are resolved as in
+    :func:`find_longest_common_substring`.
+    """
+    cdef tuple r
+    if PyUnicode_Check(a) and PyUnicode_Check(b):
+        r = _lcs_str(<str>a, <str>b, 0)
+    elif PyBytes_Check(a) and PyBytes_Check(b):
+        r = _lcs_bytes(<bytes>a, <bytes>b, 0)
+    else:
+        raise TypeError("longest_common_substring() needs two str or two bytes arguments")
+    return a[r[0]:r[0] + r[2]]
+
+
+# Test/benchmark hooks: force one algorithm.  method: "auto", "dp" or "sam".
+def _find_lcs(a, b, str method="auto"):
+    cdef int m = {"auto": 0, "dp": 1, "sam": 2}[method]
+    if PyUnicode_Check(a) and PyUnicode_Check(b):
+        return _lcs_str(<str>a, <str>b, m)
+    _check_bytes(a, "a")
+    _check_bytes(b, "b")
+    return _lcs_bytes(<bytes>a, <bytes>b, m)
+
+
+
 __all__ = [
     "find_shared_prefix",
     "find_shared_suffix",
     "find_shared_prefix_bytes",
     "find_shared_suffix_bytes",
+    "find_longest_common_substring",
+    "find_longest_common_substring_bytes",
+    "longest_common_substring",
     "commonprefix",
 ]

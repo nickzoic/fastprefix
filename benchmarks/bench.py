@@ -10,9 +10,17 @@ Contestants
   fast.commonprefix         list of strings -> str     (Cython)
   py helper                 min/max + Python loop      (the "simple helper")
   os.path.commonprefix      the stdlib function (same algorithm as py helper)
+
+Longest common substring
+  fast.find_longest_common_substring[_bytes]   suffix automaton / tiny DP (Cython)
+  difflib                   SequenceMatcher(None, a, b, autojunk=False)
+                            .find_longest_match()  -- same answer, ties included
+  py DP                     rolling-row O(n*m) dynamic programme
 """
 import argparse
+import difflib
 import os
+import random
 import platform
 import time
 import warnings
@@ -50,7 +58,15 @@ def py_find_shared_prefix(a, b):
 
 
 def timeit(fn, budget=0.25, repeat=5):
-    """Best-of-`repeat` seconds per call, ~`budget` seconds per repeat."""
+    """Best-of-`repeat` seconds per call, ~`budget` seconds per repeat.
+
+    Calls that take over a second are timed once.
+    """
+    t = time.perf_counter()
+    fn()
+    first = time.perf_counter() - t
+    if first > 1.0:
+        return first
     n = 1
     while True:
         t = time.perf_counter()
@@ -75,7 +91,59 @@ def fmt(sec):
         return f"{sec * 1e9:,.0f} ns"
     if sec < 1e-3:
         return f"{sec * 1e6:,.1f} µs"
-    return f"{sec * 1e3:,.2f} ms"
+    if sec < 1:
+        return f"{sec * 1e3:,.2f} ms"
+    return f"{sec:,.2f} s"
+
+
+def py_lcs_dp(a, b):
+    """Rolling-row DP; same tie-break as difflib (earliest in a, then in b)."""
+    best = ei = ej = 0
+    prev = [0] * (len(b) + 1)
+    for i, ca in enumerate(a):
+        cur = [0] * (len(b) + 1)
+        for j, cb in enumerate(b):
+            if ca == cb:
+                v = prev[j] + 1
+                cur[j + 1] = v
+                if v > best:
+                    best, ei, ej = v, i, j
+        prev = cur
+    return (ei - best + 1, ej - best + 1, best) if best else (0, 0, 0)
+
+
+def difflib_lcs(a, b):
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(
+        0, len(a), 0, len(b))
+    return (m.a, m.b, m.size)
+
+
+def lcs_datasets(n):
+    """Name -> (a, b) pairs of ~n characters."""
+    rng = random.Random(2024)
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    a = "".join(rng.choice(letters) for _ in range(n))
+    b = "".join(rng.choice(letters) for _ in range(n))
+    vocab = ["".join(rng.choice(letters) for _ in range(rng.randint(2, 9)))
+             for _ in range(2000)]
+
+    def text():
+        out, size = [], 0
+        while size < n:
+            w = rng.choice(vocab)
+            out.append(w)
+            size += len(w) + 1
+        return " ".join(out)[:n]
+
+    t1, t2 = text(), text()
+    chars = list(t1)
+    for _ in range(max(1, n // 100)):          # ~1% of characters edited
+        chars[rng.randrange(len(chars))] = "#"
+    return {
+        "random lowercase letters": (a, b),
+        "random 'words' (pseudo-text)": (t1, t2),
+        "edited copy (1% of chars changed)": (t1, "".join(chars)),
+    }
 
 
 def make_pair(prefix_len, fill):
@@ -193,6 +261,41 @@ def main():
         t_p = timeit(lambda: py_helper([a, b]), budget=0.15)
         out(f"| {n:,} | {fmt(t_f)} | {fmt(t_p)} | {t_p / t_f:,.0f}× |")
     out()
+
+    out("## Longest common substring\n")
+    out("Answers are checked to be identical to difflib's (including tie-breaking). "
+        "difflib is quadratic, so the 10,000 and 50,000 character rows are timed with "
+        "a single call; the pure-Python DP is only run up to 1,000.\n")
+    lcs_sizes = [100, 1_000, 10_000, 50_000]
+    for dname in ["random lowercase letters", "random 'words' (pseudo-text)",
+                  "edited copy (1% of chars changed)"]:
+        out(f"### {dname}\n")
+        out("| length of each string | LCS length | fast (str) | fast (bytes) | difflib | py DP | "
+            "speed-up vs difflib |")
+        out("|---:|---:|---:|---:|---:|---:|---:|")
+        for n in lcs_sizes:
+            a, b = lcs_datasets(n)[dname]
+            ba, bb = a.encode(), b.encode()
+            got = fp.find_longest_common_substring(a, b)
+            assert fp.find_longest_common_substring_bytes(ba, bb) == got
+            t_fast = timeit(lambda: fp.find_longest_common_substring(a, b))
+            t_fastb = timeit(lambda: fp.find_longest_common_substring_bytes(ba, bb))
+            if n <= 1_000:
+                assert difflib_lcs(a, b) == got
+                t_dl = timeit(lambda: difflib_lcs(a, b), budget=0.25)
+            else:
+                t0 = time.perf_counter()
+                res_dl = difflib_lcs(a, b)
+                t_dl = time.perf_counter() - t0
+                assert res_dl == got
+            dl, sp = fmt(t_dl), f"{t_dl / t_fast:,.0f}\u00d7"
+            if n <= 1_000:
+                assert py_lcs_dp(a, b) == got
+                dp = fmt(timeit(lambda: py_lcs_dp(a, b), budget=0.25))
+            else:
+                dp = "\u2014"
+            out(f"| {n:,} | {got[2]:,} | {fmt(t_fast)} | {fmt(t_fastb)} | {dl} | {dp} | {sp} |")
+        out()
 
     if args.markdown:
         with open(args.markdown, "w") as fh:
