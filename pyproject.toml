@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "Cython>=3.1"]
+requires = ["setuptools>=77", "Cython>=3.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,9 @@ name = "fastprefix"
 version = "0.1.0"
 description = "Fast shared prefix/suffix for str, plus a drop-in os.path.commonprefix replacement"
 readme = "README.md"
+license = "CC0-1.0"
+license-files = ["LICENSE"]
+keywords = ["string", "prefix", "suffix", "longest common substring", "commonprefix", "cython"]
 requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Cython",

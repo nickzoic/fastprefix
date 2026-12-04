@@ -68,7 +68,7 @@ so large alphabets such as full Unicode text cost no more than DNA).  Inputs
 that are tiny (`n·m` ≲ 16·(n+m)) use a small rolling-row DP instead, which is
 faster there, and the GIL is released on large inputs.  Memory is roughly
 150–250 bytes per character of the *shorter* string; that string must be
-shorter than 2³⁰ characters.
+shorter than 2³⁰ characters (about 8 million on 32-bit builds).
 
 The result matches
 `difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match()`
@@ -144,5 +144,12 @@ pytest
 ```
 
 CI builds and tests on Linux, macOS and Windows for Python 3.10–3.14 (plus
-3.15-dev, allowed to fail); tagged releases build an sdist and wheels with
-cibuildwheel and upload them as workflow artifacts.
+3.15-dev, allowed to fail).  Tagged releases build an sdist and wheels for
+Linux (x86_64, i686, aarch64, ppc64le, s390x; manylinux and musllinux),
+macOS (x86_64, arm64) and Windows (AMD64, x86, ARM64) with cibuildwheel, and
+publish them to PyPI with Trusted Publishing; see [RELEASING.md](RELEASING.md).
+
+## License
+
+[CC0 1.0 Universal](LICENSE): dedicated to the public domain, to the extent
+possible under law.

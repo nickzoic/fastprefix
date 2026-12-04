@@ -1,0 +1,6 @@
+# Ship the Cython source, not its generated C: Cython (a build requirement)
+# regenerates it for the installing Python, so a stale .c can't be picked up.
+include LICENSE README.md
+include src/fastprefix/_fastprefix.pyx
+exclude src/fastprefix/_fastprefix.c
+recursive-include tests *.py

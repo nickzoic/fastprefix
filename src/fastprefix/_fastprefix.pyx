@@ -27,7 +27,7 @@ string against a UCS-2 string) fall back to a plain C character loop.
 
 cimport cython
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_GET_SIZE
-from libc.stdint cimport int32_t, uint32_t, uint64_t
+from libc.stdint cimport int32_t, uint32_t, uint64_t, SIZE_MAX
 from libc.stdlib cimport calloc, free, malloc, realloc
 
 cdef extern from "Python.h":
@@ -470,7 +470,10 @@ cdef int _sam_build(const symA* a, Py_ssize_t na, Sam* sam) noexcept nogil:
     cdef uint32_t c, ch
     cdef uint64_t key
 
-    if na >= SAM_MAX_LEN:
+    # The allocations below total under 250 bytes per character plus a small
+    # constant; the SIZE_MAX / 512 bound keeps that arithmetic from wrapping on
+    # 32-bit builds (where it allows ~8 million characters).
+    if na >= SAM_MAX_LEN or <size_t>na > SIZE_MAX // 512:
         return -2
     cap_states = 2 * na + 2
     cap_edges = 3 * na + 4
@@ -633,7 +636,9 @@ cdef int _run(const symA* a, Py_ssize_t na, const symB* b, Py_ssize_t nb,
               int method, Py_ssize_t* res) noexcept nogil:
     cdef Py_ssize_t tmp[3]
     cdef int rc
-    if method == 1 or (method == 0 and na * nb <= <Py_ssize_t>DP_FACTOR * (na + nb)):
+    # (compared in double: na * nb overflows a 32-bit Py_ssize_t at ~46k x 46k)
+    if method == 1 or (method == 0 and
+                       <double>na * <double>nb <= <double>DP_FACTOR * (<double>na + <double>nb)):
         return _dp_core(a, na, b, nb, res)
     if na <= nb:
         return _sam_core(a, na, b, nb, True, res)
@@ -838,7 +843,7 @@ cdef class CommonSubstringIndex:
     may be shared between threads.
 
     Costs roughly 150-250 bytes per character of *reference*, which must be
-    shorter than 2**30 characters.
+    shorter than 2**30 characters (about 8 million on 32-bit builds).
     """
     cdef Sam _sam
     cdef bint _built
