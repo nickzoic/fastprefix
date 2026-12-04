@@ -4,11 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastprefix"
-version = "0.1.0"
+version = "0.0.5"
 description = "Fast shared prefix/suffix for str, plus a drop-in os.path.commonprefix replacement"
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Development Status :: 3 - Alpha",
     "Programming Language :: Cython",
     "Programming Language :: Python :: 3",
     "Typing :: Typed",
