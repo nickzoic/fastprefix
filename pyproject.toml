@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastprefix"
-version = "0.0.5"
+version = "0.0.6"
 description = "Fast shared prefix/suffix for str, plus a drop-in os.path.commonprefix replacement"
 readme = "README.md"
 license = "CC0-1.0"
 license-files = ["LICENSE"]
-keywords = ["string", "prefix", "suffix", "longest common substring", "commonprefix", "cython"]
+keywords = ["string", "prefix", "suffix", "commonprefix", "cython"]
 requires-python = ">=3.10"
 classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
