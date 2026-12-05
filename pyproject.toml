@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastprefix"
-version = "0.0.6"
+version = "0.0.7"
 description = "Fast shared prefix/suffix for str, plus a drop-in os.path.commonprefix replacement"
 readme = "README.md"
 license = "CC0-1.0"

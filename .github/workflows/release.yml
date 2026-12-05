@@ -138,26 +138,6 @@ jobs:
           name: dist
           path: dist/*
 
-  publish-testpypi:
-    name: publish to TestPyPI
-    needs: collect
-    if: github.event_name == 'workflow_dispatch' && inputs.testpypi
-    runs-on: ubuntu-latest
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/fastprefix
-    permissions:
-      id-token: write   # required for Trusted Publishing
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-
   publish-pypi:
     name: publish to PyPI
     needs: collect
