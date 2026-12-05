@@ -2,15 +2,25 @@
 
 Fast shared prefix / suffix and longest common substring functions.
 
-Includes a direct replacement for `os.path.commonprefix`, which 
-is deprecated in Python 3.15 as it isn't really all that useful for paths
-(if you're working with paths, try `os.path.commonpath` instead!)
+Includes a direct replacement for [`os.path.commonprefix`](https://docs.python.org/3/library/os.path.html#os.path.commonprefix), which is
+[deprecated in Python 3.15](https://github.com/python/cpython/issues/74453)
+as it isn't really all that useful for paths.
+If you're working with paths, try
+[`os.path.commonpath`](https://docs.python.org/3/library/os.path.html#os.path.commonpath) instead!
 
-But it was sometimes used in bioinformatics where wanting to find
-the common prefix of strings of nucleotides is quite common,
-and perhaps your code uses it too.  There's no 'official' replacement
-for `commonprefix`, so this library includes a direct replacement as a wrapper
-around a fast Cython implementation of `find_shared_prefix`.
+But it was sometimes used in bioinformatics where it's pretty common
+to wanting to find the common prefix of strings of nucleotides etc.
+Perhaps your code uses it too.  There's no 'official' replacement
+for `commonprefix`, so this library includes a direct `commonprefix`
+replacement which is both faster and won't generate annoying deprecation
+warnings.
+
+`commonprefix` is a wrapper around `find_shared_prefix`, which is
+implemented in Cython for speed.  It takes a list (etc) of strings (etc)
+and returns the string (etc) common to all of them.
+If what you actually want is just a *count* of the length of the common
+prefix of 2 strings, you can call `find_shared_prefix` directly and it'll
+return the count as an integer.
 
 ```python
 >>> from fastprefix import find_shared_prefix, commonprefix
@@ -20,9 +30,9 @@ around a fast Cython implementation of `find_shared_prefix`.
 'ATGGACGACG'
 ```
 
-There's also a `find_shared_suffix` and function, and equivalent
+There's also an efficient `find_shared_suffix` function, and equivalent
 `find_shared_prefix_bytes` and `find_shared_suffix_bytes` functions
-which work on `bytes` (and subclasses)
+which work on `bytes` (and subclasses) in case that's what you've got.
 
 | function | description |
 |---|---|
@@ -32,24 +42,11 @@ which work on `bytes` (and subclasses)
 | `find_shared_suffix_bytes(b1: bytes, b2: bytes) -> int` | same, for `bytes` |
 | `commonprefix(m)` | same results as `os.path.commonprefix(m)`, without the `DeprecationWarning`; accepts `str`, `bytes`, `os.PathLike`, `str` subclasses, and sequences of lists/tuples |
 
-## How it works
-
-When both strings use the same PEP 393 storage width (the common case) the
-comparison runs on the raw buffers: a short word-at-a-time probe for early
-mismatches, then `memcmp` over 256-byte blocks (libc's `memcmp` is SIMD
-optimised), then a word-at-a-time scan to find the exact mismatching byte.
-Strings of different storage widths (e.g. Latin-1 vs UCS-2) use a plain C
-character loop, which is slower but still much faster than Python.
-
-The word/`memcmp` fast path is compiled for GCC and Clang; other compilers
-fall back to a byte loop.
-
 ## Performance
 
 The general advice is to replace `commonprefix` with a Python loop, however
-this is very much slower than `commonprefix` on Python 3.14.
-This code provides a highly optimized version
-which is quite a lot faster than a Python loop for large common prefixes:
+this is quite slow so this code provides a highly optimized version which is
+faster even for short prefixes and very much faster for long ones:
 
 | N | `find_shared_prefix` | `commonprefix` | simple Python helper | `os.path.commonprefix` | speed-up vs `os.path.commonprefix` |
 |---:|---:|---:|---:|---:|---:|
@@ -63,8 +60,8 @@ which is quite a lot faster than a Python loop for large common prefixes:
 on Python 3.14.6, x86-64 Linux, best of 5*
 
 Performance is slightly less for non-ASCII strings (UCS-2
-and UCS-4) but still comparable to Python 3.14's `commonprefix`
-and much better than a Python loop.
+and UCS-4) than for ASCII strings or bytes, but still very much
+faster than a Python loop.
 
 ## Development
 
@@ -80,6 +77,6 @@ pytest
 [CC0 1.0 Universal](LICENSE): dedicated to the public domain, to the extent
 possible under law.
 
-This code was generated with Claude, based on a some
-very specific prompting from me, an actual human with
-a use for a fast string prefix function.
+This code and the test cases were generated with [Claude](https://claude.ai/),
+based on a some very specific prompting from me, [an actual human](https://nick.zoic.org)
+with a use for a fast string prefix function.  Take it or leave it.
